@@ -8,7 +8,7 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
-    "check": "node --check server.js && node --check db/database.js && node --check db/validation.js && node --check db/migrate.js && node --check public/app.js && node --check public/login.js",
+    "check": "node --check server.js && node --check db/database.js && node --check db/costing.js && node --check db/validation.js && node --check db/migrate.js && node --check public/app.js && node --check public/login.js",
     "test": "node --test tests/*.test.js"
   },
   "dependencies": {
