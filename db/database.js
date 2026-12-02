@@ -4,6 +4,7 @@ const {Pool}=require('pg');
 const {ApiError,text,number,date,id,choice,money,list}=require('./validation');
 const {migrate}=require('./migrate');
 const {allocateLedgerPayments}=require('./invoice-balances');
+const {calculateLandedCost}=require('./costing');
 const COLLECTIONS=['customers','invoices','inventory','jobs','expenses','staff','payments','staffLedger','inventoryUses','vendors','vendorPurchases','vendorPayments','inventoryLots','invoiceItemCosts','inventoryUseCosts'];
 const STATUSES=['Pending','Printing','Ready','Delivered'];
 const TYPES=['roll','ink','accessory'];
@@ -66,7 +67,7 @@ async function getData(conn=pool) {
     conn.query('SELECT id,staff_id AS "staffId",to_char(date,\'YYYY-MM-DD\') AS date,type,amount::float8 AS amount,note FROM staff_ledger ORDER BY created_at,id'),
     conn.query('SELECT id,inventory_id AS "itemId",to_char(use_date,\'YYYY-MM-DD\') AS date,quantity::float8 AS qty,note,cost_amount::float8 AS "costAmount" FROM inventory_uses ORDER BY use_date,created_at,id'),
     conn.query('SELECT id,name,phone,address,contact_person AS "contactPerson",notes FROM vendors ORDER BY name,id'),
-    conn.query(`SELECT vp.id,vp.vendor_id AS "vendorId",vp.inventory_id AS "inventoryId",to_char(vp.purchase_date,'YYYY-MM-DD') AS date,vp.quantity::float8 AS quantity,vp.unit,vp.unit_cost::float8 AS "unitCost",vp.total_amount::float8 AS total,vp.note,
+    conn.query(`SELECT vp.id,vp.vendor_id AS "vendorId",vp.inventory_id AS "inventoryId",to_char(vp.purchase_date,'YYYY-MM-DD') AS date,vp.quantity::float8 AS quantity,vp.unit,vp.unit_cost::float8 AS "unitCost",vp.other_expense_amount::float8 AS "otherExpenseAmount",vp.landed_unit_cost::float8 AS "landedUnitCost",vp.selling_rate::float8 AS "sellingRate",vp.total_amount::float8 AS total,vp.note,
       COALESCE(SUM(vpay.amount),0)::float8 AS "paidAmount",
       (vp.total_amount-COALESCE(SUM(vpay.amount),0))::float8 AS balance
       FROM vendor_purchases vp LEFT JOIN vendor_payments vpay ON vpay.purchase_id=vp.id
@@ -143,8 +144,8 @@ async function createInventory(body) {
         const total=money(qty*prate);
         if(initialPaid>total)throw new ApiError(400,'Initial payment cannot exceed opening purchase total');
         const purchaseId=newId();
-        await client.query('INSERT INTO vendor_purchases(id,vendor_id,inventory_id,purchase_date,quantity,unit,unit_cost,total_amount,note) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)',
-          [purchaseId,preferredVendorId,item.id,purchaseDate,qty,unit,prate,total,'Initial inventory stock']);
+        await client.query('INSERT INTO vendor_purchases(id,vendor_id,inventory_id,purchase_date,quantity,unit,unit_cost,total_amount,note,other_expense_amount,landed_unit_cost,selling_rate) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,0,$7,$10)',
+          [purchaseId,preferredVendorId,item.id,purchaseDate,qty,unit,prate,total,'Initial inventory stock',srate]);
         await client.query('INSERT INTO inventory_lots(id,inventory_id,vendor_id,purchase_id,received_date,original_quantity,remaining_quantity,unit_cost,source) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)',
           [newId(),item.id,preferredVendorId,purchaseId,purchaseDate,qty,qty,prate,'purchase']);
         if(initialPaid>0){
@@ -199,33 +200,56 @@ async function createVendorPurchase(body){
   const inventoryId=id(body.inventoryId,'Inventory item');
   const purchaseDate=date(body.date);
   const quantity=number(body.quantity,'Purchase quantity',{min:0.0001,max:1e8,positive:true});
-  const unitCost=money(number(body.unitCost,'Unit purchase cost',{max:1e8}));
-  const total=money(quantity*unitCost);
-  const paidAmount=money(number(body.paidAmount??0,'Amount paid',{max:1e10}));
+  const unitCost=Number(number(body.unitCost,'Vendor purchase rate per unit',{max:1e8}).toFixed(4));
+  const otherExpense=money(number(body.otherExpense??0,'Other landed expenses',{max:1e10}));
+  const costing=calculateLandedCost(quantity,unitCost,otherExpense);
+  const landedUnitCost=costing.landedUnitCost;
+  const vendorTotal=costing.vendorTotal;
+  const landedTotal=costing.landedTotal;
+  if(vendorTotal>999999999999.99||landedTotal>999999999999.99||landedUnitCost>1e10)throw new ApiError(400,'Purchase cost is above the supported database limit');
+  const paidAmount=money(number(body.paidAmount??0,'Amount paid to vendor',{max:1e10}));
   const method=choice(body.method||'cash',PAYMENT_METHODS,'Payment method');
   const accountName=text(body.accountName??'','Cash / bank account',120,{optional:true});
   const reference=text(body.reference??'','Payment reference',120,{optional:true});
   const note=text(body.note??'','Purchase note',500,{optional:true});
-  if(paidAmount>total)throw new ApiError(400,'Paid amount cannot exceed purchase total');
+  if(paidAmount>vendorTotal)throw new ApiError(400,'Vendor payment cannot exceed the vendor invoice amount (excluding other landed expenses)');
   const purchaseId=newId();
+  let sellingRate=0;
   await transaction(async client=>{
     const vendor=await client.query('SELECT id FROM vendors WHERE id=$1',[vendorId]);
     if(!vendor.rowCount)throw new ApiError(404,'Vendor not found');
-    const item=await client.query('SELECT id,unit FROM inventory WHERE id=$1 FOR UPDATE',[inventoryId]);
+    const item=await client.query('SELECT id,unit,srate::float8 AS srate FROM inventory WHERE id=$1 FOR UPDATE',[inventoryId]);
     if(!item.rowCount)throw new ApiError(404,'Inventory item not found');
     if(item.rows[0].unit!==body.unit && body.unit)throw new ApiError(400,'Purchase unit does not match inventory unit');
-    await client.query('INSERT INTO vendor_purchases(id,vendor_id,inventory_id,purchase_date,quantity,unit,unit_cost,total_amount,note) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)',
-      [purchaseId,vendorId,inventoryId,purchaseDate,quantity,item.rows[0].unit,unitCost,total,note]);
-    await client.query('INSERT INTO inventory_lots(id,inventory_id,vendor_id,purchase_id,received_date,original_quantity,remaining_quantity,unit_cost,source) VALUES($1,$2,$3,$4,$5,$6,$6,$7,$8)',
-      [newId(),inventoryId,vendorId,purchaseId,purchaseDate,quantity,unitCost,'purchase']);
-    await client.query('UPDATE inventory SET qty=qty+$1,prate=$2,preferred_vendor_id=$3 WHERE id=$4',
-      [quantity,unitCost,vendorId,inventoryId]);
+    sellingRate=body.sellingRate===undefined||body.sellingRate===null||body.sellingRate===''?
+      Number(item.rows[0].srate||0):money(number(body.sellingRate,'Selling rate',{max:1e8}));
+    await client.query(
+      'INSERT INTO vendor_purchases(id,vendor_id,inventory_id,purchase_date,quantity,unit,unit_cost,total_amount,note,other_expense_amount,landed_unit_cost,selling_rate) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)',
+      [purchaseId,vendorId,inventoryId,purchaseDate,quantity,item.rows[0].unit,unitCost,vendorTotal,note,otherExpense,landedUnitCost,sellingRate]
+    );
+    // FIFO inventory cost is the fully loaded cost, not just the vendor's rate.
+    await client.query(
+      'INSERT INTO inventory_lots(id,inventory_id,vendor_id,purchase_id,received_date,original_quantity,remaining_quantity,unit_cost,source) VALUES($1,$2,$3,$4,$5,$6,$6,$7,$8)',
+      [newId(),inventoryId,vendorId,purchaseId,purchaseDate,quantity,landedUnitCost,'purchase']
+    );
+    // The latest default cost/rate are shown on the inventory master for future purchases/sales.
+    await client.query(
+      'UPDATE inventory SET qty=qty+$1,prate=$2,srate=$3,preferred_vendor_id=$4 WHERE id=$5',
+      [quantity,landedUnitCost,sellingRate,vendorId,inventoryId]
+    );
+    // Supplier payable includes only the vendor bill; otherExpense is capitalized into stock cost.
     if(paidAmount>0){
-      await client.query('INSERT INTO vendor_payments(id,vendor_id,purchase_id,payment_date,amount,method,account_name,reference,note) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)',
-        [newId(),vendorId,purchaseId,purchaseDate,paidAmount,method,accountName,reference,note]);
+      await client.query(
+        'INSERT INTO vendor_payments(id,vendor_id,purchase_id,payment_date,amount,method,account_name,reference,note) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)',
+        [newId(),vendorId,purchaseId,purchaseDate,paidAmount,method,accountName,reference,note]
+      );
     }
   });
-  return {id:purchaseId,vendorId,inventoryId,date:purchaseDate,quantity,unitCost,total,paidAmount,balance:money(total-paidAmount)};
+  return {
+    id:purchaseId,vendorId,inventoryId,date:purchaseDate,quantity,
+    unitCost,otherExpense,landedUnitCost,landedTotal,sellingRate,
+    total:vendorTotal,paidAmount,balance:money(vendorTotal-paidAmount)
+  };
 }
 
 async function createVendorPayment(body){
@@ -537,8 +561,11 @@ async function importLegacy(payload) {
       const vendorId=id(purchase.vendorId);
       const inventoryId=id(purchase.inventoryId);
       if(!knownVendors.has(vendorId)||!knownInventory.has(inventoryId))throw new ApiError(400,'Vendor purchase references a missing vendor or inventory item');
-      await client.query('INSERT INTO vendor_purchases(id,vendor_id,inventory_id,purchase_date,quantity,unit,unit_cost,total_amount,note) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)',[
-        purchaseId,vendorId,inventoryId,date(purchase.date),number(purchase.quantity,'Purchase quantity',{min:0.0001,max:1e8,positive:true}),text(purchase.unit??'pcs','Unit',25),number(purchase.unitCost,'Unit cost',{max:1e8}),money(number(purchase.total,'Purchase total',{max:1e10})),text(purchase.note??'','Purchase note',500,{optional:true})]);
+      const importedUnitCost=number(purchase.unitCost,'Unit cost',{max:1e8});
+      const importedOther=money(number(purchase.otherExpenseAmount??0,'Other landed expenses',{max:1e10}));
+      const importedLanded=Number((purchase.landedUnitCost??(importedUnitCost+importedOther/Number(purchase.quantity))).toFixed(4));
+      await client.query('INSERT INTO vendor_purchases(id,vendor_id,inventory_id,purchase_date,quantity,unit,unit_cost,total_amount,note,other_expense_amount,landed_unit_cost,selling_rate) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)',[
+        purchaseId,vendorId,inventoryId,date(purchase.date),number(purchase.quantity,'Purchase quantity',{min:0.0001,max:1e8,positive:true}),text(purchase.unit??'pcs','Unit',25),importedUnitCost,money(number(purchase.total,'Purchase total',{max:1e10})),text(purchase.note??'','Purchase note',500,{optional:true}),importedOther,importedLanded,number(purchase.sellingRate??0,'Selling rate',{max:1e8})]);
       knownPurchases.add(purchaseId);
     }
     for(const payment of records.vendorPayments){
