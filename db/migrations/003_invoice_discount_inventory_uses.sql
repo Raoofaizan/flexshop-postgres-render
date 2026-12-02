@@ -11,3 +11,4 @@ CREATE TABLE IF NOT EXISTS inventory_uses (
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS inventory_uses_date_idx ON inventory_uses(use_date,inventory_id);
+
