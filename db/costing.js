@@ -1,9 +1,19 @@
 'use strict';
 
-function calculateLandedCost(quantity, vendorRate, otherExpense = 0) {
+function roundMoney(value) {
+  return Math.round((value + Number.EPSILON) * 100) / 100;
+}
+
+function roundRate(value) {
+  return Number(value.toFixed(4));
+}
+
+// otherExpensePerUnit is entered by the user as Rs. per sqft / unit.
+// The batch total is calculated automatically from quantity.
+function calculateLandedCost(quantity, vendorRate, otherExpensePerUnit = 0) {
   const qty = Number(quantity);
   const rate = Number(vendorRate);
-  const extra = Number(otherExpense || 0);
+  const extraPerUnit = Number(otherExpensePerUnit || 0);
 
   if (!Number.isFinite(qty) || qty <= 0) {
     throw new RangeError('Purchase quantity must be greater than zero');
@@ -11,16 +21,23 @@ function calculateLandedCost(quantity, vendorRate, otherExpense = 0) {
   if (!Number.isFinite(rate) || rate < 0) {
     throw new RangeError('Vendor rate must be zero or greater');
   }
-  if (!Number.isFinite(extra) || extra < 0) {
-    throw new RangeError('Other expense must be zero or greater');
+  if (!Number.isFinite(extraPerUnit) || extraPerUnit < 0) {
+    throw new RangeError('Other expense per unit must be zero or greater');
   }
 
-  const vendorTotal = Math.round((qty * rate + Number.EPSILON) * 100) / 100;
-  const otherTotal = Math.round((extra + Number.EPSILON) * 100) / 100;
-  const landedTotal = Math.round((vendorTotal + otherTotal + Number.EPSILON) * 100) / 100;
-  const landedUnitCost = Number((landedTotal / qty).toFixed(4));
+  const vendorTotal = roundMoney(qty * rate);
+  const otherTotal = roundMoney(qty * extraPerUnit);
+  const landedTotal = roundMoney(vendorTotal + otherTotal);
+  const landedUnitCost = roundRate(landedTotal / qty);
 
-  return { vendorTotal, otherExpense: otherTotal, landedTotal, landedUnitCost };
+  return {
+    vendorTotal,
+    otherExpense: otherTotal,
+    otherExpenseTotal: otherTotal,
+    otherExpensePerUnit: roundRate(extraPerUnit),
+    landedTotal,
+    landedUnitCost
+  };
 }
 
 module.exports = { calculateLandedCost };
