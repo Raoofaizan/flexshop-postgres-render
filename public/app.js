@@ -35,8 +35,13 @@ function today(){ const d=new Date();return [d.getFullYear(),String(d.getMonth()
 document.getElementById('dateNow').textContent = new Date().toDateString();
 
 const TABS = [
- ['dashboard','📊 Dashboard'],['invoices','🧾 Invoicing'],['customers','👥 Customers'],
- ['inventory','📦 Inventory'],['vendors','🚚 Vendors & Purchases'],['uses','🧰 Daily Uses'],['jobs','🏷️ Job Orders'],['expenses','💰 Expenses & Staff'],['reports','📈 Reports'],['settings','⚙️ Settings']
+ ['dashboard','📊 Dashboard'],
+ ['sales','🧾 Sales & Customers'],
+ ['inventory','📦 Inventory & Uses'],
+ ['vendors','🚚 Vendors & Costing'],
+ ['operations','🧰 Operations'],
+ ['reports','📈 Reports'],
+ ['settings','⚙️ Settings']
 ];
 let active = 'dashboard';
 function renderNav(){
@@ -48,13 +53,10 @@ function renderMain(){
  const m = document.getElementById('app');
  try{
   if(active==='dashboard') m.innerHTML = viewDashboard();
-  if(active==='invoices') m.innerHTML = viewInvoices();
-  if(active==='customers') m.innerHTML = viewCustomers();
-  if(active==='inventory') m.innerHTML = viewInventory();
+  if(active==='sales') m.innerHTML = viewSales();
+  if(active==='inventory') m.innerHTML = viewInventory()+viewUses();
   if(active==='vendors') m.innerHTML = viewVendors();
-  if(active==='uses') m.innerHTML = viewUses();
-  if(active==='jobs') m.innerHTML = viewJobs();
-  if(active==='expenses') m.innerHTML = viewExpenses();
+  if(active==='operations') m.innerHTML = viewJobs()+viewExpenses();
   if(active==='reports') m.innerHTML = viewReports();
   if(active==='settings') m.innerHTML = viewSettings();
   wireEvents();
@@ -63,6 +65,9 @@ function renderMain(){
   const r=document.getElementById('reloadApp');if(r)r.onclick=()=>location.reload();
  }
 }
+function viewSales(){ return viewInvoices()+viewCustomers(); }
+function viewOperations(){ return viewJobs()+viewExpenses(); }
+
 function custName(id){ const c=DB.customers.find(c=>c.id===id); return c?c.name:'-'; }
 // The server allocates ledger payments to older invoices first (FIFO),
 // and returns the remaining balance for each invoice.
@@ -142,30 +147,108 @@ function manualUseCostTotal(){
 function materialProfitTotal(){return grossProfitTotal();}
 
 // ---------- DASHBOARD ----------
+let dashboardMode='day';
+let dashboardDate=today();
+
+function parseLocalDate(value){
+ const parts=String(value||today()).split('-').map(Number);
+ return new Date(parts[0],parts[1]-1,parts[2],12,0,0,0);
+}
+function ymd(value){
+ return [value.getFullYear(),String(value.getMonth()+1).padStart(2,'0'),String(value.getDate()).padStart(2,'0')].join('-');
+}
+function dashboardDateRange(){
+ const selected=parseLocalDate(dashboardDate||today());
+ let start=new Date(selected),end=new Date(selected);
+ if(dashboardMode==='week'){
+  const mondayOffset=(selected.getDay()+6)%7;
+  start.setDate(selected.getDate()-mondayOffset);
+  end=new Date(start);
+  end.setDate(start.getDate()+6);
+ }else if(dashboardMode==='month'){
+  start=new Date(selected.getFullYear(),selected.getMonth(),1,12);
+  end=new Date(selected.getFullYear(),selected.getMonth()+1,0,12);
+ }
+ return {start:ymd(start),end:ymd(end),startDate:start,endDate:end};
+}
+function inDateRange(value,range){
+ return String(value||'')>=range.start && String(value||'')<=range.end;
+}
+function invoiceCogs(inv){
+ return (inv.items||[]).reduce((sum,it)=>sum+Number(it.cogsAmount??(Number(it.sqft||0)*Number(it.purchaseRate||0))),0);
+}
+function salesCalendarHtml(){
+ const monthDate=parseLocalDate(dashboardDate||today());
+ const year=monthDate.getFullYear(),month=monthDate.getMonth();
+ const first=new Date(year,month,1,12),days=new Date(year,month+1,0,12).getDate();
+ const offset=(first.getDay()+6)%7;
+ const totals=new Map();
+ for(const inv of DB.invoices){totals.set(inv.date,(totals.get(inv.date)||0)+Number(inv.total||0));}
+ const weekday=['Mon','Tue','Wed','Thu','Fri','Sat','Sun'];
+ let cells=weekday.map(day=>`<div class="muted" style="text-align:center;font-weight:700;padding:7px">${day}</div>`).join('');
+ for(let i=0;i<offset;i++)cells+='<div></div>';
+ for(let day=1;day<=days;day++){
+  const dateKey=ymd(new Date(year,month,day,12));
+  const sale=totals.get(dateKey)||0;
+  const selected=dateKey===dashboardDate;
+  cells+=`<button type="button" data-dashboard-day="${dateKey}" style="min-height:76px;text-align:left;padding:7px;border:1px solid ${selected?'var(--accent2)':'var(--border)'};border-radius:9px;background:${selected?'var(--accent-soft)':'var(--card)'};color:var(--text);cursor:pointer">
+   <b>${day}</b><br><small style="display:block;margin-top:7px;font-size:10px;color:${sale>0?'var(--good)':'var(--muted)'}">${sale>0?money(sale):'—'}</small>
+  </button>`;
+ }
+ const remainder=(offset+days)%7;
+ if(remainder)for(let i=remainder;i<7;i++)cells+='<div></div>';
+ return `<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap"><h2 style="margin:0">Sales Calendar — ${first.toLocaleString(undefined,{month:'long',year:'numeric'})}</h2><span class="muted">Select a date to view daily sales</span></div><div style="display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:6px;margin-top:12px">${cells}</div></div>`;
+}
+
 function viewDashboard(){
- const rev=DB.invoices.reduce((s,i)=>s+Number(i.total),0);
- const cogs=totalCostOfGoodsSold();
- const grossProfit=rev-cogs;
- const exp=DB.expenses.reduce((s,e)=>s+Number(e.amount),0);
- const payroll=DB.staff.reduce((s,x)=>s+Number(x.sal),0);
- const manualUseCost=manualUseCostTotal();
- const netProfit=grossProfit-exp-payroll-manualUseCost;
- const due=DB.invoices.reduce((s,i)=>s+invoiceDue(i),0);
+ const range=dashboardDateRange();
+ const periodInvoices=DB.invoices.filter(i=>inDateRange(i.date,range));
+ const sales=periodInvoices.reduce((sum,i)=>sum+Number(i.total||0),0);
+ const cogs=periodInvoices.reduce((sum,i)=>sum+invoiceCogs(i),0);
+ const grossProfit=sales-cogs;
+ const operatingExpenses=DB.expenses.filter(e=>inDateRange(e.date,range)).reduce((sum,e)=>sum+Number(e.amount||0),0);
+ const manualUseCost=DB.inventoryUses.filter(u=>inDateRange(u.date,range)).reduce((sum,u)=>sum+Number(u.costAmount||0),0);
+ const netOperating=grossProfit-operatingExpenses-manualUseCost;
+ const vendorPaid=DB.vendorPayments.filter(p=>inDateRange(p.date,range)).reduce((sum,p)=>sum+Number(p.amount||0),0);
+ const purchaseOtherCosts=DB.vendorPurchases.filter(p=>inDateRange(p.date,range)).reduce((sum,p)=>sum+Number(p.otherExpenseAmount||0),0);
+ const vendorPayables=vendorOutstandingTotal();
+ const customerReceivables=DB.invoices.reduce((sum,i)=>sum+invoiceDue(i),0);
+ const collections=periodInvoices.reduce((sum,i)=>sum+Number(i.paidAmt||0),0)+DB.payments.filter(p=>inDateRange(p.date,range)).reduce((sum,p)=>sum+Number(p.amount||0),0);
  const lowStock=DB.inventory.filter(x=>x.type==='roll'?x.qty<=x.rollSize:x.qty<=0);
- const recent=[...DB.invoices].sort((a,b)=>b.date.localeCompare(a.date)).slice(0,6);
  const todays=[...DB.invoices].filter(i=>i.date===today()).sort((a,b)=>String(b.createdAt||'').localeCompare(String(a.createdAt||'')));
  const todayTotal=todays.reduce((sum,inv)=>sum+Number(inv.total),0);
+ const rangeLabel=range.start===range.end?range.start:`${range.start} to ${range.end}`;
  return `
- <div class="grid3">
-  <div class="stat"><b>${money(rev)}</b><span>Net Sales (after discounts)</span></div>
-  <div class="stat"><b>${money(cogs)}</b><span>Cost of Goods Sold (FIFO)</span></div>
-  <div class="stat"><b style="color:${grossProfit>=0?'var(--good)':'var(--danger)'}">${money(grossProfit)}</b><span>Gross Profit</span></div>
-  <div class="stat"><b style="color:${netProfit>=0?'var(--good)':'var(--danger)'}">${money(netProfit)}</b><span>Estimated Net Profit (after expenses, payroll & non-sale usage)</span></div>
-  <div class="stat"><b>${money(manualUseCost)}</b><span>Non-sale Stock Usage Cost</span></div>
-  <div class="stat"><b>${money(vendorPaymentTotal())}</b><span>Vendor Payments (cash outflow)</span></div>
-  <div class="stat"><b style="color:${vendorOutstandingTotal()>0?'var(--danger)':'var(--good)'}">${money(vendorOutstandingTotal())}</b><span>Vendor Payables</span></div>
-  <div class="stat"><b style="color:var(--danger)">${money(due)}</b><span>Customer Outstanding</span></div>
+ <div class="card">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+   <div><h2 style="margin:0">Business Overview</h2><p class="muted" style="margin:5px 0 0">Sales, stock costing, cash flow and outstanding balances</p></div>
+   <div class="row" style="gap:6px;flex-wrap:wrap">
+    <button class="btn ${dashboardMode==='day'?'':'ghost'} sm" data-dashboard-mode="day">Daily</button>
+    <button class="btn ${dashboardMode==='week'?'':'ghost'} sm" data-dashboard-mode="week">Weekly</button>
+    <button class="btn ${dashboardMode==='month'?'':'ghost'} sm" data-dashboard-mode="month">Monthly</button>
+   </div>
+  </div>
+  <div class="row row3" style="margin-top:12px;align-items:end">
+   <div><label for="dashboardDate">Calendar / Select Date</label><input id="dashboardDate" type="date" value="${esc(dashboardDate)}"></div>
+   <div><label>Selected Period</label><div style="padding:10px;border:1px solid var(--border);border-radius:8px;background:var(--bg)">${esc(rangeLabel)}</div></div>
+   <div><label>Invoices in Period</label><div style="padding:10px;border:1px solid var(--border);border-radius:8px;background:var(--bg)">${periodInvoices.length}</div></div>
+  </div>
  </div>
+ <div class="grid3">
+  <div class="stat"><b>${money(sales)}</b><span>Total Sales (after discount)</span></div>
+  <div class="stat"><b>${money(cogs)}</b><span>Cost of Sales (FIFO landed cost)</span></div>
+  <div class="stat"><b style="color:${grossProfit>=0?'var(--good)':'var(--danger)'}">${money(grossProfit)}</b><span>Gross Profit</span></div>
+  <div class="stat"><b>${money(operatingExpenses)}</b><span>Operating Expenses in Period</span></div>
+  <div class="stat"><b>${money(vendorPaid)}</b><span>Paid to Vendors in Period</span></div>
+  <div class="stat"><b>${money(purchaseOtherCosts)}</b><span>Other Purchase Costs Added to Stock</span></div>
+  <div class="stat"><b style="color:var(--danger)">${money(vendorPayables)}</b><span>Vendor Payables (Current)</span></div>
+  <div class="stat"><b style="color:var(--danger)">${money(customerReceivables)}</b><span>Customer Receivables (Current)</span></div>
+  <div class="stat"><b style="color:${netOperating>=0?'var(--good)':'var(--danger)'}">${money(netOperating)}</b><span>Operating Result (after recorded expenses & non-sale use)</span></div>
+  <div class="stat"><b>${money(collections)}</b><span>Customer Collections in Period</span></div>
+  <div class="stat"><b>${money(manualUseCost)}</b><span>Non-sale Stock Usage Cost</span></div>
+  <div class="stat"><b>${money(vendorPurchaseTotal())}</b><span>All-time Vendor Purchases</span></div>
+ </div>
+ ${salesCalendarHtml()}
  <div class="card">
   <h2>Today's Invoices — ${esc(today())} (${todays.length})</h2>
   <p class="muted">Today's billed amount: <b>${money(todayTotal)}</b> · Edit, delete or print from here.</p>
@@ -174,21 +257,19 @@ function viewDashboard(){
   </tbody></table></div>
  </div>
  <div class="card">
-  <h2>Vendor Purchase Summary</h2>
-  <div class="grid3">
-   <div class="stat"><b>${money(vendorPurchaseTotal())}</b><span>Total Stock Purchases</span></div>
-   <div class="stat"><b>${money(vendorPaymentTotal())}</b><span>Total Paid to Vendors</span></div>
-   <div class="stat"><b>${money(vendorOutstandingTotal())}</b><span>Remaining Vendor Balance</span></div>
-  </div>
-  <p class="muted">Vendor payments are shown as cash/bank outflow. Gross profit is calculated using the FIFO cost of stock actually sold, so unsold inventory is not expensed twice.</p>
+  <h2>Vendor Payables Summary</h2>
+  <div class="tw"><table><tr><th>Vendor</th><th class="right">Purchase Bill</th><th class="right">Paid</th><th class="right">Payable</th></tr>
+   ${DB.vendors.map(v=>{const rows=DB.vendorPurchases.filter(p=>p.vendorId===v.id);const total=rows.reduce((sum,p)=>sum+Number(p.total||0),0);const paid=rows.reduce((sum,p)=>sum+Number(p.paidAmount||0),0);return `<tr><td>${esc(v.name)}</td><td class="right">${money(total)}</td><td class="right">${money(paid)}</td><td class="right">${money(total-paid)}</td></tr>`;}).join('')||'<tr><td colspan="4">No vendors yet</td></tr>'}
+  </table></div>
  </div>
  <div class="card">
   <h2>Recent Invoices</h2>
   <div class="tw"><table><tr><th>#</th><th>Customer</th><th>Date</th><th class="right">Total</th><th class="right">Balance</th><th>Status</th></tr>
-  ${recent.map(i=>`<tr><td>${esc(i.no)}</td><td>${esc(custName(i.customerId))}</td><td>${esc(i.date)}</td><td class="right">${money(i.total)}</td><td class="right">${money(invoiceDue(i))}</td><td><span class="pill ${invoiceStatus(i)==='Paid'?'paid':'due'}">${invoiceStatus(i)}</span></td></tr>`).join('')||'<tr><td colspan="6">No invoices yet</td></tr>'}
+  ${[...DB.invoices].sort((a,b)=>b.date.localeCompare(a.date)).slice(0,6).map(i=>`<tr><td>${esc(i.no)}</td><td>${esc(custName(i.customerId))}</td><td>${esc(i.date)}</td><td class="right">${money(i.total)}</td><td class="right">${money(invoiceDue(i))}</td><td>${invoiceStatus(i)}</td></tr>`).join('')||'<tr><td colspan="6">No invoices yet</td></tr>'}
   </table></div>
  </div>
- ${lowStock.length?`<div class="card"><h2>⚠ Low Stock Alerts</h2><div class="tw"><table><tr><th>Company</th><th>Item</th><th>Remaining</th></tr>${lowStock.map(x=>`<tr><td>${esc(x.company)}</td><td>${esc(x.name)}</td><td class="lowstock">${x.qty.toFixed(1)} ${esc(x.unit)}</td></tr>`).join('')}</table></div></div>`:''}`;
+ ${lowStock.length?`<div class="card"><h2>⚠ Low Stock Alerts</h2><div class="tw"><table><tr><th>Company</th><th>Item</th><th>Remaining</th></tr>${lowStock.map(x=>`<tr><td>${esc(x.company)}</td><td>${esc(x.name)}</td><td class="lowstock">${x.qty.toFixed(2)} ${esc(x.unit)}</td></tr>`).join('')}</table></div></div>`:''}
+ `;
 }
 
 // ---------- CUSTOMERS ----------
@@ -299,37 +380,45 @@ function viewInventory(){
  </div>
 
  <div class="card">
-  <h2>Receive Stock / New Purchase</h2>
-  <p class="muted">Every receipt creates a vendor-linked FIFO cost batch and increases inventory stock.</p>
+  <h2>Receive Stock & Calculate Landed Cost</h2>
+  <p class="muted">Select an inventory item to auto-fill its preferred vendor and last vendor rate. Other expenses are spread across this batch quantity and added to FIFO stock cost. Vendor payable remains the supplier bill only.</p>
   <div class="row row4">
-   <div><label>Vendor</label><select id="purchase_vendor"><option value="">-- select vendor --</option>${vendorOptions}</select></div>
    <div><label>Inventory Item</label><select id="purchase_item"><option value="">-- select item --</option>${itemOptions}</select></div>
+   <div><label>Vendor (auto-selected)</label><select id="purchase_vendor"><option value="">-- select vendor --</option>${vendorOptions}</select></div>
    <div><label>Purchase Date</label><input id="purchase_date" type="date" value="${today()}"></div>
-   <div><label>Quantity (${esc('item unit')})</label><input id="purchase_qty" type="number" min="0.0001" step="any"></div>
+   <div><label id="purchase_qty_label">Purchase Quantity</label><input id="purchase_qty" type="number" min="0.0001" step="any"></div>
   </div>
   <div class="row row4">
-   <div><label>Purchase Rate per Unit</label><input id="purchase_rate" type="number" min="0" step="0.01"></div>
-   <div><label>Amount Paid Now</label><input id="purchase_paid" type="number" min="0" step="0.01" value="0"></div>
+   <div><label>Vendor Rate per Unit (Rs.)</label><input id="purchase_rate" type="number" min="0" step="0.0001"></div>
+   <div><label>Other Expense Total (Rs.)</label><input id="purchase_other_expense" type="number" min="0" step="0.01" value="0" placeholder="Shipping + ink + wastage etc."></div>
+   <div><label>Selling Rate per Unit (Rs.)</label><input id="purchase_selling_rate" type="number" min="0" step="0.01"></div>
+   <div><label>Amount Paid to Vendor Now</label><input id="purchase_paid" type="number" min="0" step="0.01" value="0"></div>
+  </div>
+  <div class="row row4">
    <div><label>Payment Method</label><select id="purchase_method"><option value="cash">Cash</option><option value="bank">Bank Transfer</option><option value="cheque">Cheque</option><option value="other">Other</option></select></div>
    <div><label>Bank / Account / Reference</label><input id="purchase_account" placeholder="Bank name / account / cheque no."></div>
+   <div><label>Purchase / Expense Note</label><input id="purchase_note" placeholder="Bill no. / shipping / ink details"></div>
+   <div class="stat"><b id="purchase_stock_preview">—</b><span>Current Stock Available</span></div>
   </div>
-  <div class="row row3">
-   <div><label>Purchase Note</label><input id="purchase_note" placeholder="Bill no. / delivery note / details"></div>
-   <div class="stat"><b id="purchase_total_preview">${money(0)}</b><span>Calculated Purchase Total</span></div>
-   <div style="align-self:end"><button class="btn" id="saveVendorPurchase">+ Receive Stock & Save Purchase</button></div>
+  <div class="grid3" style="margin-top:10px">
+   <div class="stat"><b id="purchase_vendor_total_preview">${money(0)}</b><span>Vendor Bill (Payable Basis)</span></div>
+   <div class="stat"><b id="purchase_landed_total_preview">${money(0)}</b><span>Total Landed Batch Cost</span></div>
+   <div class="stat"><b id="purchase_landed_rate_preview">Rs. 0.00</b><span>Actual Cost per Unit</span></div>
+   <div class="stat"><b id="purchase_margin_preview">Rs. 0.00</b><span>Expected Gross Margin per Unit</span></div>
   </div>
+  <button class="btn" id="saveVendorPurchase" style="margin-top:12px">+ Receive Stock & Save Costing</button>
  </div>
 
  <div class="card">
   <h2>Inventory (${DB.inventory.length} items)</h2>
   <div class="tw"><table>
-   <tr><th>Type</th><th>Company</th><th>Item</th><th>Preferred Vendor</th><th>Stock Remaining</th><th>Used Today</th><th>Purchase Cost</th><th>Selling Rate</th><th></th></tr>
+   <tr><th>Type</th><th>Company</th><th>Item</th><th>Preferred Vendor</th><th>Stock Remaining</th><th>Used Today</th><th>Landed Cost</th><th>Selling Rate</th><th>Expected Margin</th><th></th></tr>
    ${DB.inventory.map(x=>{
     const low=x.type==='roll'?x.qty<=x.rollSize:x.qty<=0;
     const stockTxt=x.type==='roll'?`${x.qty.toFixed(1)} sqft (${(x.qty/x.rollSize).toFixed(1)} rolls)`:`${x.qty.toFixed(2)} ${esc(x.unit)}`;
     const usedToday=usedTodayById.get(x.id)||0;
-    return `<tr><td>${esc(x.type)}</td><td>${esc(x.company)}</td><td>${esc(x.name)}</td><td><select id="ivendor_${esc(x.id)}"><option value="">No preferred vendor</option>${vendors.map(v=>`<option value="${esc(v.id)}" ${v.id===x.preferredVendorId?'selected':''}>${esc(v.name)}</option>`).join('')}</select><button class="btn ghost sm" data-save-item-vendor="${esc(x.id)}">Save</button></td><td class="${low?'lowstock':''}">${stockTxt}</td><td>${usedToday.toFixed(2)} ${esc(x.unit)}</td><td>${money(x.prate)}/${esc(x.unit)}</td><td>${money(x.srate)}/${esc(x.unit)}</td><td><button class="btn danger sm" data-del-inv="${esc(x.id)}">Del</button></td></tr>`;
-   }).join('')||'<tr><td colspan="9">No inventory yet</td></tr>'}
+    return `<tr><td>${esc(x.type)}</td><td>${esc(x.company)}</td><td>${esc(x.name)}</td><td><select id="ivendor_${esc(x.id)}"><option value="">No preferred vendor</option>${vendors.map(v=>`<option value="${esc(v.id)}" ${v.id===x.preferredVendorId?'selected':''}>${esc(v.name)}</option>`).join('')}</select><button class="btn ghost sm" data-save-item-vendor="${esc(x.id)}">Save</button></td><td class="${low?'lowstock':''}">${stockTxt}</td><td>${usedToday.toFixed(2)} ${esc(x.unit)}</td><td>${money(x.prate)}/${esc(x.unit)}</td><td>${money(x.srate)}/${esc(x.unit)}</td><td>${money(Number(x.srate||0)-Number(x.prate||0))}/${esc(x.unit)}</td><td><button class="btn danger sm" data-del-inv="${esc(x.id)}">Del</button></td></tr>`;
+   }).join('')||'<tr><td colspan="10">No inventory yet</td></tr>'}
   </table></div>
  </div>`;
 }
@@ -509,7 +598,7 @@ function viewVendors(){
 
  <div class="card">
   <h2>Pay Vendor / Record Payment</h2>
-  <p class="muted">Payments are linked to a specific purchase. You can pay a purchase in multiple instalments. Payment reduces the vendor payable and records cash/bank outflow.</p>
+  <p class="muted">Payments are linked to the supplier bill and may be made in instalments. Shipping, ink and wastage entered in Costing are capitalized into inventory cost; they do not increase the amount payable to the sheet vendor.</p>
   <div class="row row4">
    <div><label>Vendor</label><select id="vendor_payment_vendor"><option value="">-- select vendor --</option>${vendorOptions}</select></div>
    <div><label>Purchase</label><select id="vendor_payment_purchase"><option value="">-- select purchase --</option>${purchaseOptions}</select></div>
@@ -527,12 +616,12 @@ function viewVendors(){
 
  <div class="card">
   <h2>Purchase History & Vendor Balances</h2>
-  <div class="tw"><table><tr><th>Date</th><th>Vendor</th><th>Product</th><th>Qty</th><th>Unit Cost</th><th>Purchase Total</th><th>Paid</th><th>Outstanding</th></tr>
+  <div class="tw"><table><tr><th>Date</th><th>Vendor</th><th>Product</th><th>Qty</th><th>Vendor Rate</th><th>Other Cost</th><th>Landed / Unit</th><th>Total Landed</th><th>Selling / Unit</th><th>Vendor Bill</th><th>Paid</th><th>Payable</th></tr>
   ${purchases.map(p=>{
    const vendor=vendors.find(v=>v.id===p.vendorId);
    const item=DB.inventory.find(i=>i.id===p.inventoryId);
-   return `<tr><td>${esc(p.date)}</td><td>${esc(vendor?.name||'-')}</td><td>${esc(item?item.company+' - '+item.name:'-')}</td><td>${Number(p.quantity).toFixed(2)} ${esc(p.unit)}</td><td>${money(p.unitCost)}</td><td>${money(p.total)}</td><td>${money(p.paidAmount)}</td><td class="${p.balance>0?'lowstock':''}">${money(p.balance)}</td></tr>`;
-  }).join('')||'<tr><td colspan="8">No purchases recorded yet</td></tr>'}
+   return `<tr><td>${esc(p.date)}</td><td>${esc(vendor?.name||'-')}</td><td>${esc(item?item.company+' - '+item.name:'-')}</td><td>${Number(p.quantity).toFixed(2)} ${esc(p.unit)}</td><td>${money(p.unitCost)}</td><td>${money(p.otherExpenseAmount||0)}</td><td>${money(p.landedUnitCost??p.unitCost)}</td><td>${money(p.landedTotal??(Number(p.quantity)*Number(p.landedUnitCost??p.unitCost)))}</td><td>${money(p.sellingRate||item?.srate||0)}</td><td>${money(p.total)}</td><td>${money(p.paidAmount)}</td><td class="${p.balance>0?'lowstock':''}">${money(p.balance)}</td></tr>`;
+  }).join('')||'<tr><td colspan="12">No purchases recorded yet</td></tr>'}
   </table></div>
  </div>
 
@@ -629,8 +718,10 @@ function viewReports(){
  const manualUseCost=manualUseCostTotal();
  const netProfit=grossProfit-exp-payroll-manualUseCost;
  const collected=DB.invoices.reduce((s,i)=>s+Number(i.paidAmt),0)+DB.payments.reduce((s,p)=>s+Number(p.amount),0);
+ const otherPurchaseCosts=DB.vendorPurchases.reduce((s,p)=>s+Number(p.otherExpenseAmount||0),0);
  const byCat={};
  DB.expenses.forEach(e=>byCat[e.cat]=(byCat[e.cat]||0)+Number(e.amount));
+ const stockValue=(DB.inventoryLots||[]).reduce((sum,lot)=>sum+Number(lot.remainingQuantity||0)*Number(lot.unitCost||0),0);
  const todayStr=today();
  const todaysItems=DB.invoices.filter(i=>i.date===todayStr).flatMap(i=>i.items);
  const sqftToday=todaysItems.filter(it=>(it.unit||'sqft')==='sqft').reduce((s,it)=>s+it.sqft,0);
@@ -638,12 +729,14 @@ function viewReports(){
  todaysItems.filter(it=>(it.unit||'sqft')!=='sqft').forEach(it=>{unitSales[it.unit]=(unitSales[it.unit]||0)+it.sqft;});
  return `<div class="grid3">
   <div class="stat"><b>${money(sales)}</b><span>Net Sales (after discounts)</span></div>
-  <div class="stat"><b>${money(cogs)}</b><span>Cost of Goods Sold (FIFO)</span></div>
-  <div class="stat"><b style="color:${grossProfit>=0?'var(--good)':'var(--danger)'}">${money(grossProfit)}</b><span>Gross Profit</span></div>
+  <div class="stat"><b>${money(cogs)}</b><span>Cost of Sales (FIFO landed cost)</span></div>
+  <div class="stat"><b style="color:${grossProfit>=0?'var(--good)':'var(--danger)'}">${money(grossProfit)}</b><span>Gross Profit = Sales − Cost of Sales</span></div>
   <div class="stat"><b>${money(collected)}</b><span>Customer Collections</span></div>
   <div class="stat"><b>${money(vendorPaymentTotal())}</b><span>Vendor Payments (cash outflow)</span></div>
   <div class="stat"><b>${money(vendorOutstandingTotal())}</b><span>Vendor Payables</span></div>
   <div class="stat"><b>${money(exp+payroll)}</b><span>Operating Expenses + Payroll</span></div>
+  <div class="stat"><b>${money(otherPurchaseCosts)}</b><span>Other Costs Capitalized into Stock</span></div>
+  <div class="stat"><b>${money(stockValue)}</b><span>Remaining Inventory at FIFO Cost</span></div>
   <div class="stat"><b>${money(manualUseCost)}</b><span>Non-sale Stock Usage Cost</span></div>
   <div class="stat"><b style="color:${netProfit>=0?'var(--good)':'var(--danger)'}">${money(netProfit)}</b><span>Estimated Net Profit</span></div>
  </div>
@@ -651,11 +744,11 @@ function viewReports(){
   <div class="stat"><b>${sqftToday.toFixed(2)} sqft</b><span>Material Sold Today (Sq.Ft)</span></div>
   <div class="stat"><b>${Object.keys(unitSales).length?Object.entries(unitSales).map(([u,v])=>v.toFixed(2)+' '+esc(u)).join(', '):'0'}</b><span>Other Items Sold Today (by Unit)</span></div>
  </div></div>
- <div class="card"><h2>Vendor Purchase & Payment Summary</h2><div class="tw"><table><tr><th>Vendor</th><th class="right">Purchases</th><th class="right">Paid</th><th class="right">Outstanding</th></tr>
- ${DB.vendors.map(v=>{const purchases=DB.vendorPurchases.filter(p=>p.vendorId===v.id);const total=purchases.reduce((s,p)=>s+Number(p.total),0);const paid=purchases.reduce((s,p)=>s+Number(p.paidAmount),0);return `<tr><td>${esc(v.name)}</td><td class="right">${money(total)}</td><td class="right">${money(paid)}</td><td class="right">${money(total-paid)}</td></tr>`;}).join('')||'<tr><td colspan="4">No vendors yet</td></tr>'}
+ <div class="card"><h2>Vendor Purchase & Payment Summary</h2><div class="tw"><table><tr><th>Vendor</th><th class="right">Vendor Bills</th><th class="right">Other Cost Added to Stock</th><th class="right">Paid</th><th class="right">Outstanding</th></tr>
+ ${DB.vendors.map(v=>{const purchases=DB.vendorPurchases.filter(p=>p.vendorId===v.id);const total=purchases.reduce((s,p)=>s+Number(p.total),0);const other=purchases.reduce((s,p)=>s+Number(p.otherExpenseAmount||0),0);const paid=purchases.reduce((s,p)=>s+Number(p.paidAmount),0);return `<tr><td>${esc(v.name)}</td><td class="right">${money(total)}</td><td class="right">${money(other)}</td><td class="right">${money(paid)}</td><td class="right">${money(total-paid)}</td></tr>`;}).join('')||'<tr><td colspan="5">No vendors yet</td></tr>'}
  </table></div></div>
- <div class="card"><h2>Current Inventory Stock</h2><div class="tw"><table><tr><th>Type</th><th>Company</th><th>Item</th><th>Remaining</th><th>Preferred Vendor</th></tr>
- ${DB.inventory.map(x=>{const v=DB.vendors.find(v=>v.id===x.preferredVendorId);return `<tr><td>${esc(x.type)}</td><td>${esc(x.company)}</td><td>${esc(x.name)}</td><td>${x.qty.toFixed(2)} ${esc(x.unit)}</td><td>${esc(v?.name||'—')}</td></tr>`;}).join('')||'<tr><td colspan="5">No inventory yet</td></tr>'}
+ <div class="card"><h2>Current Inventory Stock</h2><div class="tw"><table><tr><th>Type</th><th>Company</th><th>Item</th><th>Remaining</th><th>Landed Cost / Unit</th><th>Selling / Unit</th><th>Expected Margin / Unit</th><th>Preferred Vendor</th></tr>
+ ${DB.inventory.map(x=>{const v=DB.vendors.find(v=>v.id===x.preferredVendorId);return `<tr><td>${esc(x.type)}</td><td>${esc(x.company)}</td><td>${esc(x.name)}</td><td>${x.qty.toFixed(2)} ${esc(x.unit)}</td><td>${money(x.prate)}</td><td>${money(x.srate)}</td><td>${money(Number(x.srate||0)-Number(x.prate||0))}</td><td>${esc(v?.name||'—')}</td></tr>`;}).join('')||'<tr><td colspan="8">No inventory yet</td></tr>'}
  </table></div></div>
  <div class="card"><h2>Today's Item-Wise Uses</h2><p class="muted">Includes invoice materials and additional manual uses (not double counted).</p><div class="tw"><table><tr><th>Item</th><th>Invoice Uses</th><th>Manual Uses</th><th>Total Used</th></tr>
  ${dailyUseByItem(todayStr).map(i=>`<tr><td>${esc(i.name)}</td><td>${i.invoice.toFixed(2)} ${esc(i.unit)}</td><td>${i.manual.toFixed(2)} ${esc(i.unit)}</td><td><b>${i.total.toFixed(2)} ${esc(i.unit)}</b></td></tr>`).join('')||'<tr><td colspan="4">No uses today</td></tr>'}
@@ -700,6 +793,9 @@ function wireEvents(){
  const onAll=(selector,handler)=>document.querySelectorAll(selector).forEach(element=>{
   element.addEventListener('click',()=>handler(element));
  });
+ onAll('[data-dashboard-mode]',b=>{dashboardMode=b.dataset.dashboardMode;renderMain();});
+ onAll('[data-dashboard-day]',b=>{dashboardDate=b.dataset.dashboardDay;dashboardMode='day';renderMain();});
+ if(q('#dashboardDate'))q('#dashboardDate').onchange=()=>{dashboardDate=q('#dashboardDate').value||today();renderMain();};
  if(q('#addVendor'))q('#addVendor').onclick=async()=>{
   const name=q('#vendor_name').value.trim();
   if(!name)return alert('Vendor name is required');
@@ -804,18 +900,42 @@ function wireEvents(){
   body.purchaseDate=today();
   await apply('/inventory','POST',body);
  };
+ function latestPurchaseForItem(itemId){
+  return [...(DB.vendorPurchases||[])].filter(p=>p.inventoryId===itemId).sort((a,b)=>String(b.date).localeCompare(String(a.date)))[0]||null;
+ }
+ function fillPurchaseDefaults(){
+  const item=DB.inventory.find(i=>i.id===q('#purchase_item')?.value);
+  if(!item)return;
+  const last=latestPurchaseForItem(item.id);
+  const vendorId=item.preferredVendorId||last?.vendorId||'';
+  if(q('#purchase_vendor'))q('#purchase_vendor').value=vendorId;
+  if(q('#purchase_rate'))q('#purchase_rate').value=Number(last?.unitCost??item.prate??0).toFixed(4);
+  if(q('#purchase_selling_rate'))q('#purchase_selling_rate').value=Number(item.srate||last?.sellingRate||0).toFixed(2);
+  if(q('#purchase_qty_label'))q('#purchase_qty_label').textContent=`Purchase Quantity (${item.unit})`;
+  if(q('#purchase_stock_preview'))q('#purchase_stock_preview').textContent=`${Number(item.qty||0).toFixed(2)} ${item.unit}`;
+  updatePurchasePreview();
+ }
  function updatePurchasePreview(){
   const qty=Number(q('#purchase_qty')?.value)||0;
   const rate=Number(q('#purchase_rate')?.value)||0;
-  if(q('#purchase_total_preview'))q('#purchase_total_preview').textContent=money(qty*rate);
+  const other=Number(q('#purchase_other_expense')?.value)||0;
+  const selling=Number(q('#purchase_selling_rate')?.value)||0;
+  const vendorTotal=qty*rate;
+  const landedTotal=vendorTotal+other;
+  const landedRate=qty>0?landedTotal/qty:0;
+  if(q('#purchase_vendor_total_preview'))q('#purchase_vendor_total_preview').textContent=money(vendorTotal);
+  if(q('#purchase_landed_total_preview'))q('#purchase_landed_total_preview').textContent=money(landedTotal);
+  if(q('#purchase_landed_rate_preview'))q('#purchase_landed_rate_preview').textContent=money(landedRate);
+  if(q('#purchase_margin_preview')){
+   const margin=selling-landedRate;
+   q('#purchase_margin_preview').textContent=money(margin);
+   q('#purchase_margin_preview').style.color=margin>=0?'var(--good)':'var(--danger)';
+  }
  }
- if(q('#purchase_item'))q('#purchase_item').onchange=()=>{
-  const item=DB.inventory.find(i=>i.id===q('#purchase_item').value);
-  if(item&&q('#purchase_rate'))q('#purchase_rate').value=Number(item.prate||0).toFixed(2);
-  updatePurchasePreview();
- };
- if(q('#purchase_qty'))q('#purchase_qty').oninput=updatePurchasePreview;
- if(q('#purchase_rate'))q('#purchase_rate').oninput=updatePurchasePreview;
+ if(q('#purchase_item'))q('#purchase_item').onchange=fillPurchaseDefaults;
+ ['#purchase_qty','#purchase_rate','#purchase_other_expense','#purchase_selling_rate'].forEach(selector=>{
+  if(q(selector))q(selector).oninput=updatePurchasePreview;
+ });
  if(q('#saveVendorPurchase'))q('#saveVendorPurchase').onclick=async()=>{
   const vendorId=q('#purchase_vendor').value;
   const inventoryId=q('#purchase_item').value;
@@ -827,7 +947,7 @@ function wireEvents(){
   if(!Number.isFinite(quantity)||quantity<=0)return alert('Enter a valid purchase quantity');
   if(!Number.isFinite(unitCost)||unitCost<0)return alert('Enter a valid purchase rate');
   const result=await apply('/vendor-purchases','POST',{
-   vendorId,inventoryId,quantity,unitCost,paidAmount,
+   vendorId,inventoryId,quantity,unitCost,otherExpense:Number(q('#purchase_other_expense').value||0),sellingRate:q('#purchase_selling_rate').value.trim()===''?null:Number(q('#purchase_selling_rate').value),paidAmount,unit:DB.inventory.find(i=>i.id===inventoryId)?.unit,
    date:q('#purchase_date').value,
    method:q('#purchase_method').value,
    accountName:q('#purchase_account').value,
@@ -870,7 +990,7 @@ function wireEvents(){
   editingInvoiceId=inv.id;draftItems=inv.items.map(it=>({...it}));
   draftCustomerId=inv.customerId;draftCustName=custName(inv.customerId);
   draftDate=inv.date;draftNo=inv.no;draftPaidAmt=inv.paidAmt;draftDiscount=inv.discount||0;draftLineItemId='';draftLineDesc='';draftNotes=inv.notes||'';
-  active='invoices';renderNav();window.scrollTo(0,0);renderMain();
+  active='sales';renderNav();window.scrollTo(0,0);renderMain();
  });
  if(q('#li_item'))q('#li_item').onchange=()=>{captureInvHeader();draftLineItemId=q('#li_item').value;draftLineDesc='';renderMain();};
  function updateInvoicePreview(){
