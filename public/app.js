@@ -381,7 +381,7 @@ function viewInventory(){
 
  <div class="card">
   <h2>Receive Stock & Calculate Landed Cost</h2>
-  <p class="muted">Select an inventory item to auto-fill its preferred vendor and last vendor rate. Other expenses are spread across this batch quantity and added to FIFO stock cost. Vendor payable remains the supplier bill only.</p>
+  <p class="muted">Enter one simple additional expense rate per sqft / unit (for example ink, shipping and wastage combined as Rs. 8 per sqft). The system multiplies it by the purchase quantity automatically. Vendor payable remains the supplier bill only.</p>
   <div class="row row4">
    <div><label>Inventory Item</label><select id="purchase_item"><option value="">-- select item --</option>${itemOptions}</select></div>
    <div><label>Vendor (auto-selected)</label><select id="purchase_vendor"><option value="">-- select vendor --</option>${vendorOptions}</select></div>
@@ -390,7 +390,7 @@ function viewInventory(){
   </div>
   <div class="row row4">
    <div><label>Vendor Rate per Unit (Rs.)</label><input id="purchase_rate" type="number" min="0" step="0.0001"></div>
-   <div><label>Other Expense Total (Rs.)</label><input id="purchase_other_expense" type="number" min="0" step="0.01" value="0" placeholder="Shipping + ink + wastage etc."></div>
+   <div><label id="purchase_other_expense_label">Other Expense per Unit (Rs.)</label><input id="purchase_other_expense" type="number" min="0" step="0.0001" value="0" placeholder="e.g. 8 per sqft"></div>
    <div><label>Selling Rate per Unit (Rs.)</label><input id="purchase_selling_rate" type="number" min="0" step="0.01"></div>
    <div><label>Amount Paid to Vendor Now</label><input id="purchase_paid" type="number" min="0" step="0.01" value="0"></div>
   </div>
@@ -402,6 +402,7 @@ function viewInventory(){
   </div>
   <div class="grid3" style="margin-top:10px">
    <div class="stat"><b id="purchase_vendor_total_preview">${money(0)}</b><span>Vendor Bill (Payable Basis)</span></div>
+   <div class="stat"><b id="purchase_other_total_preview">${money(0)}</b><span>Other Expense Total (Auto)</span></div>
    <div class="stat"><b id="purchase_landed_total_preview">${money(0)}</b><span>Total Landed Batch Cost</span></div>
    <div class="stat"><b id="purchase_landed_rate_preview">Rs. 0.00</b><span>Actual Cost per Unit</span></div>
    <div class="stat"><b id="purchase_margin_preview">Rs. 0.00</b><span>Expected Gross Margin per Unit</span></div>
@@ -912,18 +913,22 @@ function wireEvents(){
   if(q('#purchase_rate'))q('#purchase_rate').value=Number(last?.unitCost??item.prate??0).toFixed(4);
   if(q('#purchase_selling_rate'))q('#purchase_selling_rate').value=Number(item.srate||last?.sellingRate||0).toFixed(2);
   if(q('#purchase_qty_label'))q('#purchase_qty_label').textContent=`Purchase Quantity (${item.unit})`;
+  if(q('#purchase_other_expense_label'))q('#purchase_other_expense_label').textContent=`Other Expense per ${item.unit==='sqft'?'Sq.Ft':item.unit} (Rs.)`;
+  if(q('#purchase_other_expense'))q('#purchase_other_expense').placeholder=`e.g. 8 per ${item.unit==='sqft'?'sqft':item.unit}`;
   if(q('#purchase_stock_preview'))q('#purchase_stock_preview').textContent=`${Number(item.qty||0).toFixed(2)} ${item.unit}`;
   updatePurchasePreview();
  }
  function updatePurchasePreview(){
   const qty=Number(q('#purchase_qty')?.value)||0;
   const rate=Number(q('#purchase_rate')?.value)||0;
-  const other=Number(q('#purchase_other_expense')?.value)||0;
+  const otherPerUnit=Number(q('#purchase_other_expense')?.value)||0;
   const selling=Number(q('#purchase_selling_rate')?.value)||0;
   const vendorTotal=qty*rate;
-  const landedTotal=vendorTotal+other;
+  const otherTotal=qty*otherPerUnit;
+  const landedTotal=vendorTotal+otherTotal;
   const landedRate=qty>0?landedTotal/qty:0;
   if(q('#purchase_vendor_total_preview'))q('#purchase_vendor_total_preview').textContent=money(vendorTotal);
+  if(q('#purchase_other_total_preview'))q('#purchase_other_total_preview').textContent=money(otherTotal);
   if(q('#purchase_landed_total_preview'))q('#purchase_landed_total_preview').textContent=money(landedTotal);
   if(q('#purchase_landed_rate_preview'))q('#purchase_landed_rate_preview').textContent=money(landedRate);
   if(q('#purchase_margin_preview')){
@@ -947,7 +952,7 @@ function wireEvents(){
   if(!Number.isFinite(quantity)||quantity<=0)return alert('Enter a valid purchase quantity');
   if(!Number.isFinite(unitCost)||unitCost<0)return alert('Enter a valid purchase rate');
   const result=await apply('/vendor-purchases','POST',{
-   vendorId,inventoryId,quantity,unitCost,otherExpense:Number(q('#purchase_other_expense').value||0),sellingRate:q('#purchase_selling_rate').value.trim()===''?null:Number(q('#purchase_selling_rate').value),paidAmount,unit:DB.inventory.find(i=>i.id===inventoryId)?.unit,
+   vendorId,inventoryId,quantity,unitCost,otherExpensePerUnit:Number(q('#purchase_other_expense').value||0),sellingRate:q('#purchase_selling_rate').value.trim()===''?null:Number(q('#purchase_selling_rate').value),paidAmount,unit:DB.inventory.find(i=>i.id===inventoryId)?.unit,
    date:q('#purchase_date').value,
    method:q('#purchase_method').value,
    accountName:q('#purchase_account').value,
