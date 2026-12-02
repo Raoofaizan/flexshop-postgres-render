@@ -201,8 +201,13 @@ async function createVendorPurchase(body){
   const purchaseDate=date(body.date);
   const quantity=number(body.quantity,'Purchase quantity',{min:0.0001,max:1e8,positive:true});
   const unitCost=Number(number(body.unitCost,'Vendor purchase rate per unit',{max:1e8}).toFixed(4));
-  const otherExpense=money(number(body.otherExpense??0,'Other landed expenses',{max:1e10}));
-  const costing=calculateLandedCost(quantity,unitCost,otherExpense);
+  // New UI sends a per-unit amount (e.g. Rs. 8 per sqft).
+  // Older clients may still send `otherExpense` as a whole-batch total.
+  const otherExpensePerUnit = body.otherExpensePerUnit !== undefined
+    ? number(body.otherExpensePerUnit,'Other expense per unit',{max:1e8})
+    : number(body.otherExpense??0,'Other landed expenses',{max:1e10}) / quantity;
+  const costing=calculateLandedCost(quantity,unitCost,otherExpensePerUnit);
+  const otherExpense=costing.otherExpense;
   const landedUnitCost=costing.landedUnitCost;
   const vendorTotal=costing.vendorTotal;
   const landedTotal=costing.landedTotal;
@@ -237,7 +242,7 @@ async function createVendorPurchase(body){
       'UPDATE inventory SET qty=qty+$1,prate=$2,srate=$3,preferred_vendor_id=$4 WHERE id=$5',
       [quantity,landedUnitCost,sellingRate,vendorId,inventoryId]
     );
-    // Supplier payable includes only the vendor bill; otherExpense is capitalized into stock cost.
+    // Supplier payable includes only the vendor bill; the calculated batch other expense is capitalized into stock cost.
     if(paidAmount>0){
       await client.query(
         'INSERT INTO vendor_payments(id,vendor_id,purchase_id,payment_date,amount,method,account_name,reference,note) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)',
@@ -247,7 +252,7 @@ async function createVendorPurchase(body){
   });
   return {
     id:purchaseId,vendorId,inventoryId,date:purchaseDate,quantity,
-    unitCost,otherExpense,landedUnitCost,landedTotal,sellingRate,
+    unitCost,otherExpense,otherExpensePerUnit:costing.otherExpensePerUnit,landedUnitCost,landedTotal,sellingRate,
     total:vendorTotal,paidAmount,balance:money(vendorTotal-paidAmount)
   };
 }
